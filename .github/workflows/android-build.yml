@@ -1,140 +1,78 @@
-name: AI Assistant APK Build
-
-on:
-  push:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
+name: AuroraVoice APK Build
+on: [push, workflow_dispatch]
 jobs:
   build:
-    name: Build Android APK
+    name: Build AuroraVoice APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Java
-        uses: actions/setup-java@v5
+      # Finds the Android project automatically, whatever it is called:
+      #  1) settings.gradle(.kts) in the repo root, or
+      #  2) in any sub-folder, or
+      #  3) inside AuroraVoice*.zip (newest first), else any .zip in the repo
+      - name: Locate project
+        run: |
+          find_settings() { find "$1" -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/.git/*' -not -path '*/build/*' | head -n 1; }
+          settings=$(find_settings .)
+          if [ -z "$settings" ]; then
+            zip=$(ls -t AuroraVoice*.zip 2>/dev/null | head -n 1 || true)
+            [ -z "$zip" ] && zip=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+            [ -z "$zip" ] && zip=$(find . -maxdepth 3 -name '*.zip' -not -path './.git/*' | sort -V | tail -n 1)
+            if [ -z "$zip" ]; then echo "::error::No Gradle project or ZIP found in the repo"; exit 1; fi
+            echo "Using ZIP: $zip"
+            unzip -q -o "$zip" -d "$RUNNER_TEMP/src"
+            settings=$(find_settings "$RUNNER_TEMP/src")
+            if [ -z "$settings" ]; then echo "::error::settings.gradle(.kts) not found inside $zip"; exit 1; fi
+          fi
+          dir=$(cd "$(dirname "$settings")" && pwd)
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          echo "Project: $dir"
+          ls -R "$dir/app" | head -n 60
+
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Locate Android Gradle project
-        id: project
-        shell: bash
+      - name: Android SDK
         run: |
-          set -euo pipefail
-          WORK_DIR="$RUNNER_TEMP/android-source"
-          mkdir -p "$WORK_DIR"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
 
-          # First check whether the repository itself contains a Gradle project.
-          SETTINGS_FILE="$(find . -maxdepth 5 -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
-            -not -path './.git/*' | head -n 1 || true)"
-
-          if [ -n "$SETTINGS_FILE" ]; then
-            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-            echo "Found Gradle project in repository: $PROJECT_DIR"
-          else
-            # Otherwise look for a project ZIP.
-            ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*.zip' \
-              -not -path './.git/*' | sort | head -n 1 || true)"
-
-            if [ -z "$ZIP_FILE" ]; then
-              echo "::error::No Gradle project or ZIP archive was found. Upload the complete Android Studio source project."
-              exit 1
-            fi
-
-            echo "Checking archive: $ZIP_FILE"
-            if ! unzip -t "$ZIP_FILE" >/dev/null 2>&1; then
-              echo "::error::The ZIP is invalid or password-encrypted. Upload an unencrypted source-project ZIP."
-              exit 1
-            fi
-
-            unzip -q "$ZIP_FILE" -d "$WORK_DIR"
-            SETTINGS_FILE="$(find "$WORK_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1 || true)"
-
-            if [ -z "$SETTINGS_FILE" ]; then
-              echo "::error::The ZIP does not contain settings.gradle or settings.gradle.kts. An APK-only archive cannot be rebuilt; upload the Android source project."
-              echo "Archive contents:"
-              find "$WORK_DIR" -maxdepth 4 -type f | head -n 60
-              exit 1
-            fi
-
-            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-            echo "Found Gradle project in archive: $PROJECT_DIR"
-          fi
-
-          if [ ! -d "$PROJECT_DIR/app" ]; then
-            echo "::error::Gradle project was found, but its app module folder is missing."
-            exit 1
-          fi
-
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Accept Android SDK licenses
-        shell: bash
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '8.9'
 
-      - name: Build debug APK
-        id: build
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -o pipefail
-          if [ -x "$PROJECT_DIR/gradlew" ]; then
-            cd "$PROJECT_DIR"
-            ./gradlew --no-daemon :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          else
-            gradle -p "$PROJECT_DIR" --no-daemon :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          fi
+          gradle :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - name: Show useful build errors
+      - name: Show errors
         if: failure()
-        shell: bash
         run: |
           touch build.log
-          {
-            grep -E '(^e: |error:|What went wrong|FAILURE:|Could not |Execution failed)' build.log | tail -n 100
-          } > errors.txt || true
+          { grep -E '^e: ' build.log | sed -E 's#^e: file://.*/(java|kotlin)/#e: #'; \
+            grep -E 'error:|ERROR:' build.log | grep -v '^e: '; \
+            grep -A15 'What went wrong' build.log; } | head -n 60 > errors_raw.txt || true
+          if [ ! -s errors_raw.txt ]; then echo "Failed before the build. Open the job and screenshot the step with the red X." > errors_raw.txt; fi
+          fold -s -w 60 errors_raw.txt > errors.txt
+          { echo '```'; cat errors.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          msg=$(sed 's/%/%25/g' errors.txt | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Build error details::$msg"
 
-          if [ ! -s errors.txt ]; then
-            echo "No matching error lines found. Open the Build debug APK step and inspect the full log." > errors.txt
-          fi
-
-          cat errors.txt
-          {
-            echo "## Build diagnostics"
-            echo '```text'
-            cat errors.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload build log
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: android-build-log
-          path: |
-            build.log
-            errors.txt
+          name: build-log
+          path: build.log
           if-no-files-found: ignore
 
-      - name: Upload debug APK
-        if: success()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: AI-Assistant-APK
-          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          name: AuroraVoice-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           
